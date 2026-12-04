@@ -21,6 +21,7 @@ type Palette = { body: string; hi: string; cheek: string }
 
 const C: Record<string, string> = {
   k: '#3b2a3a', w: '#ffffff', g: '#8d8d9b', G: '#6a6a80', y: '#ffd166', b: '#6bb5ff', B: '#3d85d8',
+  K: '#3b2a3a', Q: '#3b2a3a', // K: Mochi's outline, Q: its eyes (same colour as k; the braille art leaves them out)
   r: '#ef476f', n: '#a0673b', t: '#d9a066', d: '#7a4a24', l: '#e8e8f0', f: '#f08fb0',
   R: '#b5223f', e: '#52b788', E: '#2d6a4f', o: '#ff9f1c', O: '#e07a00', m: '#ff8fab', u: '#2b3a67', i: '#ffe3b3',
 }
@@ -180,14 +181,14 @@ const bodyPx = (p: Palette, f: Frame): Px[] => {
   const sil: [number, number, number][] = [ // y, outline left x, outline right x
     [5, 3, 12], [6, 2, 13], [7, 1, 14], [8, 1, 14], [9, 1, 14], [10, 1, 14], [11, 1, 14], [12, 2, 13], [13, 3, 12],
   ]
-  for (let x = 4; x <= 11; x++) out.push([x, 4, 'k'], [x, 14, 'k'])
+  for (let x = 4; x <= 11; x++) out.push([x, 4, 'K'], [x, 14, 'K'])
   for (const [y, l, r] of sil) {
-    out.push([l, y, 'k'], [r, y, 'k'], ...row(l + 1, r - 1, y))
+    out.push([l, y, 'K'], [r, y, 'K'], ...row(l + 1, r - 1, y))
   }
   out.push([4, 6, 'h'], [5, 6, 'h'], [4, 7, 'h'], [12, 12, 's'])
   // eyes
   const e = f.eyes ?? 'open'
-  const E = (x: number, y: number): Px => [x, y, 'k']
+  const E = (x: number, y: number): Px => [x, y, 'Q']
   const eyeSets: Record<string, Px[]> = {
     open: [E(5, 8), E(5, 9), E(10, 8), E(10, 9)],
     blink: [E(5, 9), E(6, 9), E(9, 9), E(10, 9)],
@@ -247,14 +248,15 @@ const accessories = (look: BuddyLook, f: Frame): Px[] => {
 }
 
 // The coloured pixels of one frame, keyed "x,y" (the SVG and the terminal cells both draw from this).
-const frameGrid = (p: Palette, f: Frame, look?: BuddyLook, i = 0): Map<string, string> => {
+// Pixels drawn with a char in `omit` are left out, and clear what lay beneath them (an eye is a gap in the fill).
+const frameGrid = (p: Palette, f: Frame, look?: BuddyLook, i = 0, omit = ''): Map<string, string> => {
   const col = (ch: string) => ch === 'p' ? p.body : ch === 'h' ? p.hi : ch === 'c' ? p.cheek : ch === 's' ? p.body : (C[ch] ?? '#000')
   const dx = f.dx ?? 0, dy = f.dy ?? 0
   const body = bodyPx(p, f).map(([x, y, c]): Px => [x + dx, y + dy, c])
   const grid = new Map<string, string>()
   const sparks = look && look.level >= 4 ? SPARKS[i % SPARKS.length]! : []
   for (const [x, y, c] of [...sparks, ...body, ...(look ? accessories(look, f) : []), ...(f.props ?? [])]) {
-    if (x >= -4 && x < 20 && y >= -4 && y < 20) grid.set(`${x},${y}`, col(c))
+    if (x >= -4 && x < 20 && y >= -4 && y < 20) omit.includes(c) ? grid.delete(`${x},${y}`) : grid.set(`${x},${y}`, col(c))
   }
   return grid
 }
@@ -340,5 +342,46 @@ export const buddyCells = (state: BuddyState, palette: number, look: BuddyLook |
     rows.push(spans)
   }
   cellCache.set(key, rows)
+  return rows
+}
+
+const brailleCache = new Map<string, CellSpan[][]>()
+// Dot bit of the pixel at (dx, dy) inside a 2x4 braille cell.
+const BRAILLE_BIT = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]] as const
+
+/**
+ * One frame as braille: each cell covers 2x4 pixels of the 16x16 grid (4 rows x 8 columns). Mochi's outline and eyes are
+ * left out (the eyes read as gaps); every other pixel sets a dot. A cell has one colour, the most common among its dots
+ * (the first met on a tie), and no background; an empty cell is a space. Neighbours with the same colour merge. Cached.
+ */
+export const buddyBraille = (state: BuddyState, palette: number, look: BuddyLook | undefined, frame = 0): CellSpan[][] => {
+  const { frames } = ANIMS[state]
+  const i = ((frame % frames.length) + frames.length) % frames.length
+  const key = `${state}|${palette % PALETTES.length}|${look?.level ?? 0}|${look?.month ?? 0}|${i}`
+  const hit = brailleCache.get(key)
+  if (hit) return hit
+  const grid = frameGrid(paletteOf(palette, look), frames[i]!, look, i, 'KQ')
+  const rows: CellSpan[][] = []
+  for (let y = 0; y < GRID; y += 4) {
+    const spans: CellSpan[] = []
+    for (let x = 0; x < GRID; x += 2) {
+      let bits = 0
+      const tally = new Map<string, number>()
+      for (let dx = 0; dx < 2; dx++) for (let dy = 0; dy < 4; dy++) {
+        const c = grid.get(`${x + dx},${y + dy}`)
+        if (!c) continue
+        bits |= BRAILLE_BIT[dx]![dy]!
+        tally.set(c, (tally.get(c) ?? 0) + 1)
+      }
+      let fg: string | undefined, best = 0
+      for (const [c, n] of tally) if (n > best) (fg = c, best = n)
+      const cell: CellSpan = bits ? { text: String.fromCharCode(0x2800 + bits), fg } : { text: ' ' }
+      const last = spans[spans.length - 1]
+      if (last && last.fg === cell.fg && (last.text[0] === ' ') === (cell.text === ' ')) last.text += cell.text
+      else spans.push(cell)
+    }
+    rows.push(spans)
+  }
+  brailleCache.set(key, rows)
   return rows
 }

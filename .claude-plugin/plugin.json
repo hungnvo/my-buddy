@@ -12,8 +12,14 @@
     "terminalArt": {
       "type": "boolean",
       "title": "Pixel Mochi in the terminal",
-      "description": "Draw Mochi as half-block pixel art above the prompt when there is room (needs 24-bit colour). Off keeps the one-line emoji.",
+      "description": "Draw Mochi as pixel art above the prompt when there is room (needs 24-bit colour). Off keeps the one-line emoji.",
       "default": true
+    },
+    "terminalArtStyle": {
+      "type": "string",
+      "title": "Terminal Mochi style",
+      "description": "braille (small, 4 rows) or blocks (full-size half-block art, 8 rows).",
+      "default": "braille"
     }
   }
 }

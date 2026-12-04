@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { BuddyCache, BuddyLimit, BuddyLook, BuddyState, BuddyTask, BuddyUsage, BuddyView } from '../types'
-import { EMOJI, LABELS, animOf, buddyCells, buddySvg } from './art'
+import { EMOJI, LABELS, animOf, buddyBraille, buddyCells, buddySvg } from './art'
 import type { Src } from './level'
 import {
   award, commitOutput, isCommit, isPrCreate, isTestCmd, isThanks, levelOf, prOutput, refreshXp, xpSummary, freshXp,
@@ -107,8 +107,12 @@ const resetText = (iso: string | undefined, now: number, weekday: boolean) => {
 }
 
 const NARROW_COLUMNS = 60
-const ART_ROWS = 8 // the terminal Mochi is 8 cells tall (2 pixels per cell)
-const ART_MIN_COLUMNS = 70 // meters + a label + the 16-column Mochi need this much room
+// The terminal Mochi: braille is 4 cells tall and 8 wide (2x4 pixels per cell), blocks is 8 tall and 16 wide (2 pixels per cell).
+const ART_SIZE = { braille: { rows: 4, minColumns: 60 }, blocks: { rows: 8, minColumns: 70 } } as const // minColumns: meters + a label + Mochi
+type ArtMode = 'braille' | 'blocks' | 'off'
+/** The terminalArt and terminalArtStyle options: off when terminalArt is false, else blocks when the style says so, else braille. */
+const artModeOf = (art: unknown, style: unknown): ArtMode =>
+  art === false || art === 'false' ? 'off' : String(style ?? '').trim().toLowerCase() === 'blocks' ? 'blocks' : 'braille'
 const SUB_COLS = 10 // one subagent in the art band: the widest emoji (background, 9 columns) and a space
 const ART_GONE_MS = 1000 // a band unrendered this long is gone: the animation timer stops (renders can lag a tick or two)
 const ART_HOLD_MS = 120_000 // after this long in one state the art holds frame 0 and stops redrawing, until the state changes
@@ -787,7 +791,7 @@ async function safe(fn: () => Promise<unknown>) {
 
 export const register: Register = (on, options) => {
   const minutes = Number(options.cacheTtlMinutes)
-  const artOn = options.terminalArt !== false && options.terminalArt !== 'false'
+  const artMode = artModeOf(options.terminalArt, options.terminalArtStyle)
   const ttlMs = (Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_TTL_MIN) * 60_000
 
 
@@ -1051,13 +1055,14 @@ export const register: Register = (on, options) => {
     const bonus = floatText(await $.clock.now())
     const line = e.props.isWorking || mainRunning ? null : cacheLine(c, await $.clock.now())
     const inline = line !== null && rows.length < 2 // the terminal never grows a row: it joins the label row
-    const art = term && artOn && (e.props.maxRows ?? Infinity) >= ART_ROWS &&
-      (e.props.bodyColumns ?? Infinity) >= ART_MIN_COLUMNS + SUB_COLS * v.subs.length
+    const size = artMode === 'off' ? null : ART_SIZE[artMode]
+    const art = term && size !== null && (e.props.maxRows ?? Infinity) >= size.rows &&
+      (e.props.bodyColumns ?? Infinity) >= size.minColumns + SUB_COLS * v.subs.length
     if (term && !art) stopArt()
     if (art) {
       const { Box, Text } = $.ui.resolve(e)
       syncArt($, v.main, await $.clock.now())
-      const cells = buddyCells(v.main, 0, look, v.main === 'idle' ? 0 : artFrame)
+      const cells = (artMode === 'blocks' ? buddyCells : buddyBraille)(v.main, 0, look, v.main === 'idle' ? 0 : artFrame)
       return (
         <Box flexDirection="row" justifyContent="space-between" width="100%">
           <Box flexDirection="column" flexShrink={0}>
@@ -1073,7 +1078,7 @@ export const register: Register = (on, options) => {
               )
             })}
           </Box>
-          <Box flexDirection="row" alignItems="flex-end">
+          <Box flexDirection="row" alignItems={artMode === 'blocks' ? 'flex-end' : 'flex-start'}>
             {v.subs.map(s => (
               <Text key={`sub-${s.id}`} dimColor>{`${EMOJI[s.state]} `}</Text>
             ))}

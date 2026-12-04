@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { EMOJI, LABELS, animOf, buddyCells, buddySvg } from '../hooks/art'
+import { EMOJI, LABELS, animOf, buddyBraille, buddyCells, buddySvg } from '../hooks/art'
 import type { CellSpan } from '../hooks/art'
 import { award, freshXp, xpLine, xpSummary } from '../hooks/level'
 
@@ -638,7 +638,7 @@ test('desktop band layout: meters, subs, label, then the main buddy, bare Svgs a
   expect(label).toBeLessThan(main)
 })
 
-test('the terminal band renders Text only, with the main buddy last', async ($, on) => {
+test('the terminal band renders Text only, with the main buddy last', { options: { terminalArt: false } }, async ($, on) => {
   turnMocks(on)
   await boot($, on, { result: {} }, 'terminal')
   await measure($, { tokens: 120_000, window: 200_000, percent: 60 })
@@ -1277,7 +1277,7 @@ test('no redraw ticks fire once the cache is cold', { options: { cacheTtlMinutes
   expect(invalidated).toBe(n)
 })
 
-test('terminal: the cache line joins the label row with one meter and never adds rows', async ($, on) => {
+test('terminal: the cache line joins the label row with one meter and never adds rows', { options: { terminalArt: false } }, async ($, on) => {
   stepMocks(on)
   await boot($, on, { result: {} }, 'terminal')
   await reply($)
@@ -3637,6 +3637,95 @@ test('buddyCells caches frames and wraps the frame index', async () => {
   expect(buddyCells('editing', 0, undefined, 0)).not.toBe(buddyCells('editing', 0, undefined, 1))
 })
 
+test('buddyBraille: 4 rows of 8 braille cells, one colour each, no background, merged neighbours', async () => {
+  for (const st of Object.keys(LABELS) as any[])
+    for (const look of [undefined, { level: 4, month: 7 }, { level: 3, month: 8 }])
+      for (let f = 0; f < 4; f++) {
+        const rows = buddyBraille(st, 1, look, f)
+        expect(rows.length).toBe(4)
+        for (const r of rows) {
+          expect([...r.map(c => c.text).join('')].length).toBe(8)
+          r.forEach((c, i) => {
+            expect(c.text).toMatch(/^( +|[⠁-⣿]+)$/)
+            expect(c.bg).toBeUndefined()
+            expect(c.fg === undefined).toBe(c.text[0] === ' ')
+            const n = r[i + 1]
+            if (n) expect(n.fg !== c.fg || (n.text[0] === ' ') !== (c.text[0] === ' ')).toBe(true)
+          })
+        }
+      }
+})
+
+// Lit dots of a braille frame as "x,y" positions in the 16x16 grid, and the colour of the cell each sits in.
+const BIT_AT: Record<number, [number, number]> = { 0x01: [0, 0], 0x02: [0, 1], 0x04: [0, 2], 0x40: [0, 3], 0x08: [1, 0], 0x10: [1, 1], 0x20: [1, 2], 0x80: [1, 3] }
+const brailleDots = (rows: CellSpan[][]) => {
+  const dots = new Map<string, string>()
+  rows.forEach((r, ry) => {
+    let cx = 0
+    for (const c of r)
+      for (const ch of c.text) {
+        const bits = ch === ' ' ? 0 : ch.charCodeAt(0) - 0x2800
+        for (const [b, [dx, dy]] of Object.entries(BIT_AT)) if (bits & +b) dots.set(`${cx * 2 + dx},${ry * 4 + dy}`, c.fg!)
+        cx++
+      }
+  })
+  return dots
+}
+
+test('braille leaves out the outline and the eyes but keeps every other pixel, dark ones included', async () => {
+  const svg = buddySvg('idle', 0, 16, { level: 1, month: 0 })
+  const all = svgPixels(svg, 0)
+  const dots = brailleDots(buddyBraille('idle', 0, { level: 1, month: 0 }, 0))
+  expect([...dots.keys()].every(k => all.has(k))).toBe(true) // nothing invented
+  const missing = [...all].filter(([k]) => !dots.has(k))
+  expect(missing.every(([, c]) => c === '#3b2a3a')).toBe(true) // only dark pixels are dropped
+  for (const k of ['4,4', '11,14', '1,8', '14,8', '5,8', '5,9', '10,8', '10,9']) expect(dots.has(k)).toBe(false) // outline and eyes
+  for (const k of ['7,11', '8,11', '6,8', '9,8']) expect(dots.has(k)).toBe(true) // mouth and fill stay
+})
+
+test('braille keeps the September graduation cap and the other hat, bow and gold details', async () => {
+  const sep = brailleDots(buddyBraille('idle', 0, { level: 3, month: 8 }, 0))
+  const svg = svgPixels(buddySvg('idle', 0, 16, { level: 3, month: 8 }), 0)
+  const cap = [...svg].filter(([, c]) => c === '#2b3a67').map(([k]) => k) // the cap is dark blue, not the outline colour
+  expect(cap.length).toBeGreaterThan(10)
+  expect(cap.every(k => sep.has(k))).toBe(true)
+  expect(new Set(sep.values()).has('#2b3a67')).toBe(true)
+  const colorsOf = (st: any, look: any, f = 0) => new Set(brailleDots(buddyBraille(st, 0, look, f)).values())
+  expect(colorsOf('idle', { level: 1, month: 0 }).has('#ef476f')).toBe(false)
+  expect(colorsOf('idle', { level: 2, month: 0 }).has('#ef476f')).toBe(true) // bow tie
+  expect(colorsOf('idle', { level: 3, month: 0 }).has('#6bb5ff')).toBe(true) // January party hat
+  expect(buddyBraille('idle', 0, { level: 3, month: 5 }, 0)).not.toEqual(buddyBraille('idle', 0, { level: 3, month: 0 }, 0))
+  expect(colorsOf('working', { level: 4, month: 0 }).has('#ffd54a')).toBe(true) // golden body
+  expect(colorsOf('working', { level: 4, month: 0 }).has('#f4a7c0')).toBe(false)
+  expect(colorsOf('reading', undefined).has('#ffffff')).toBe(true) // the book prop's pages
+})
+
+test('a braille cell takes the most common colour of its dots', async () => {
+  for (const st of ['idle', 'reading', 'editing'] as any[]) {
+    const look = { level: 3, month: 8 }
+    const g = svgPixels(buddySvg(st, 0, 16, look), 0)
+    buddyBraille(st, 0, look, 0).forEach((r, ry) => {
+      let cx = 0
+      for (const c of r) for (const ch of c.text) {
+        const n = new Map<string, number>()
+        for (let dx = 0; dx < 2; dx++) for (let dy = 0; dy < 4; dy++) {
+          const col = g.get(`${cx * 2 + dx},${ry * 4 + dy}`)
+          if (col && brailleDots([[{ text: ch, fg: 'x' }]]).has(`${dx},${dy}`)) n.set(col, (n.get(col) ?? 0) + 1)
+        }
+        if (ch !== ' ') expect(c.fg).toBe([...n].find(([, k]) => k === Math.max(...n.values()))![0]) // a tie goes to the first colour met (column by column, top down)
+        cx++
+      }
+    })
+  }
+})
+
+test('buddyBraille caches frames and wraps the frame index', async () => {
+  expect(buddyBraille('editing', 0, undefined, 1)).toBe(buddyBraille('editing', 0, undefined, 1))
+  expect(buddyBraille('editing', 0, undefined, 5)).toBe(buddyBraille('editing', 0, undefined, 1))
+  expect(buddyBraille('editing', 0, undefined, 0)).not.toBe(buddyBraille('editing', 0, undefined, 1))
+  expect(buddyBraille('editing', 0, undefined, -3)).toBe(buddyBraille('editing', 0, undefined, 1)) // negative wraps too
+})
+
 // The art rows of a drawn tree (keys art-N), as a count and as an identity of what is on screen.
 const artNodes = (tree: any) => findAll(tree, n => typeof n.props?.key === 'string' && /^art-\d+$/.test(n.props.key))
 const artRows = (tree: any) => artNodes(tree).length
@@ -3646,7 +3735,7 @@ const ART = { maxRows: 8, bodyColumns: 100 }
 const termBand = ($: any, props: Record<string, unknown> = {}) => bandWith($, { ...ART, ...props }, 'terminal')
 const EDIT = { tool: 'Edit', file_path: '/x/register.ts' } as any
 
-test('terminal band draws 8 art rows when there is room, with the label left of the Mochi', async ($, on) => {
+test('terminal band draws 8 art rows when there is room, with the label left of the Mochi', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
   turnMocks(on)
   const clock = await boot($, on, { result: {} }, 'terminal')
   await clock.advance(800)
@@ -3665,7 +3754,7 @@ test('terminal band draws 8 art rows when there is room, with the label left of 
   await ui.unmount()
 })
 
-test('terminal band falls back to the emoji line when short, narrow or terminalArt is off', async ($, on) => {
+test('blocks: the terminal band falls back to the emoji line when short or narrow', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
   turnMocks(on)
   const clock = await boot($, on, { result: {} }, 'terminal')
   await clock.advance(800)
@@ -3695,6 +3784,103 @@ test('terminalArt=false keeps the emoji line even with room', { options: { termi
   expect(artRows(tree)).toBe(0)
   expect(JSON.stringify(tree)).toContain('(o.o)# editing register.ts')
   await ui.unmount()
+})
+
+const brailleText = (tree: any) => /[⠁-⣿]/.test(JSON.stringify(tree))
+
+test('terminal band draws 4 braille rows by default, top-aligned, label left of the Mochi', async ($, on) => {
+  turnMocks(on)
+  const clock = await boot($, on, { result: {} }, 'terminal')
+  await clock.advance(800)
+  await $.tool.call(EDIT)
+  await tmeasure($, [{ kind: 'five_hour', percentUsed: 10 }])
+  const ui = await termBand($)
+  const tree = await ui.drawn()
+  const out = JSON.stringify(tree)
+  expect(artRows(tree)).toBe(4)
+  expect(brailleText(tree)).toBe(true)
+  expect(artText(tree)).toBe(false) // no half blocks
+  expect(out).not.toContain('backgroundColor')
+  expect(out).toMatch(/editing register\.ts/)
+  expect(out).not.toContain('(o.o)#')
+  expect(out).toContain('"alignItems":"flex-start"')
+  expect(out.indexOf('editing register.ts')).toBeLessThan(out.indexOf('art-0'))
+  await ui.unmount()
+})
+
+test('braille art needs 4 rows and 60 columns, plus 10 per subagent', async ($, on) => {
+  turnMocks(on)
+  const clock = await boot($, on, { result: {} }, 'terminal')
+  await clock.advance(800)
+  await $.tool.call(EDIT)
+  await tmeasure($, [{ kind: 'five_hour', percentUsed: 10 }])
+  for (const props of [{ maxRows: 3 }, { maxRows: 1 }, { bodyColumns: 59 }]) {
+    const ui = await termBand($, props)
+    const tree = await ui.drawn()
+    expect(artRows(tree)).toBe(0)
+    expect(brailleText(tree)).toBe(false)
+    expect(JSON.stringify(tree)).toContain('(o.o)# editing register.ts')
+    await ui.unmount()
+  }
+  const ui = await termBand($, { maxRows: 4, bodyColumns: 60 }) // exactly enough
+  expect(artRows(await ui.drawn())).toBe(4)
+  await ui.unmount()
+  await $.tool.call(sub('s1'))
+  const withSub = await termBand($, { maxRows: 4, bodyColumns: 69 })
+  expect(artRows(await withSub.drawn())).toBe(0) // 60 + 10 for the subagent
+  await withSub.unmount()
+  const enough = await termBand($, { maxRows: 4, bodyColumns: 70 })
+  expect(artRows(await enough.drawn())).toBe(4)
+  await enough.unmount()
+})
+
+test('blocks gives the full-size 8-row half-block art', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
+  turnMocks(on)
+  const clock = await boot($, on, { result: {} }, 'terminal')
+  await clock.advance(800)
+  await $.tool.call(EDIT)
+  await tmeasure($, [{ kind: 'five_hour', percentUsed: 10 }])
+  const ui = await termBand($)
+  const tree = await ui.drawn()
+  expect(artRows(tree)).toBe(8)
+  expect(artText(tree)).toBe(true)
+  expect(brailleText(tree)).toBe(false)
+  expect(JSON.stringify(tree)).toContain('"flexDirection":"row","alignItems":"flex-end"') // the art group sits on the bottom
+  await ui.unmount()
+  const four = await termBand($, { maxRows: 4 }) // 8 rows are needed
+  expect(artRows(await four.drawn())).toBe(0)
+  await four.unmount()
+})
+
+// terminalArt / terminalArtStyle -> art rows drawn (0 = the emoji line)
+for (const [name, options, rows] of [
+  ['style braille', { terminalArtStyle: 'braille' }, 4],
+  ['terminalArt true with an unknown style', { terminalArt: true, terminalArtStyle: 'x' }, 4],
+  ['style BLOCKS', { terminalArtStyle: 'BLOCKS' }, 8],
+  ['style "blocks " with a trailing space', { terminalArtStyle: 'blocks ' }, 8],
+  ['terminalArt false beats style blocks', { terminalArt: false, terminalArtStyle: 'blocks' }, 0],
+] as [string, Record<string, unknown>, number][])
+  test(`terminal art options: ${name} draws ${rows} art rows`, { options }, async ($, on) => {
+    turnMocks(on)
+    const clock = await boot($, on, { result: {} }, 'terminal')
+    await clock.advance(800)
+    await $.tool.call(EDIT)
+    await tmeasure($, [{ kind: 'five_hour', percentUsed: 10 }])
+    const ui = await termBand($)
+    expect(artRows(await ui.drawn())).toBe(rows)
+    await ui.unmount()
+  })
+
+test('the desktop svg is unchanged by the braille art (checksum of every state, palette and look)', async () => {
+  let all = ''
+  for (const st of Object.keys(LABELS) as any[])
+    for (const pal of [0, 2])
+      for (const look of [undefined, { level: 2, month: 0 }, { level: 3, month: 5 }, { level: 3, month: 8 }, { level: 4, month: 11 }])
+        all += buddySvg(st, pal, 16, look)
+  let h = 0x811c9dc5 // FNV-1a
+  for (let i = 0; i < all.length; i++) h = Math.imul(h ^ all.charCodeAt(i), 0x01000193) >>> 0
+  expect(all.length).toBe(668590)
+  expect(h.toString(16)).toBe('963a7045') // taken before the braille change
 })
 
 test('the desktop band is untouched by terminal art', async ($, on) => {
@@ -3753,7 +3939,7 @@ test('terminal art advances frames on the clock for a busy state', async ($, on)
   await ui.unmount()
 })
 
-test('terminal art holds frame 0 and runs no timer while idle', async ($, on) => {
+test('terminal art holds frame 0 and runs no timer while idle', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
   turnMocks(on)
   const invalidated = countInvalidates(on)
   const clock = await boot($, on, { result: {} }, 'terminal')
@@ -3784,7 +3970,7 @@ test('a state change restarts the terminal art timer; rapid changes leave only o
   await ui.unmount()
 })
 
-test('the terminal art timer stops when the band falls back to the emoji', async ($, on) => {
+test('the terminal art timer stops when the band falls back to the emoji', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
   const { clock, ticks } = await busyEditing($, on)
   const ui = await termBand($)
   await ui.drawn()
@@ -3812,7 +3998,7 @@ test('the terminal art timer stops once the band is gone', async ($, on) => {
 
 // ---------------------------------------------------------------- terminal art: timer lifecycle and gating (gap hunt)
 
-test('art band keeps subagents as emoji and the 8 rows', async ($, on) => {
+test('art band keeps subagents as emoji and the 8 rows', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
   turnMocks(on)
   const clock = await boot($, on, { result: {} }, 'terminal')
   await clock.advance(800)
@@ -3847,7 +4033,7 @@ test('a survey stops the art timer and art animation resumes after it', async ($
   await back.unmount()
 })
 
-test('art timer restarts after a size fallback when art comes back', async ($, on) => {
+test('art timer restarts after a size fallback when art comes back', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
   const { clock, ticks } = await busyEditing($, on)
   const small = await termBand($, { maxRows: 4 })
   await small.drawn()
@@ -3922,7 +4108,7 @@ test('the art timer stops once everything is idle and nothing is left to show', 
   await ui.unmount()
 })
 
-test('terminal art through /buddy-demo animates and leaves no timer after it ends', async ($, on) => {
+test('terminal art through /buddy-demo animates and leaves no timer after it ends', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
   turnMocks(on)
   const invalidated = countInvalidates(on)
   const clock = await boot($, on, { result: {} }, 'terminal')
@@ -4015,7 +4201,7 @@ test('after two minutes in one state the art holds frame 0 and stops redrawing; 
   await ui.unmount()
 })
 
-test('art needs room for the subagents too: 70 columns plus 10 per sub', async ($, on) => {
+test('art needs room for the subagents too: 70 columns plus 10 per sub', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
   turnMocks(on)
   const clock = await boot($, on, { result: {} }, 'terminal')
   await clock.advance(800)
@@ -4066,7 +4252,7 @@ test('hold window: just under two minutes still animates; returning to a state a
   await ui.unmount()
 })
 
-test('subagents appearing and leaving mid-animation switch layouts and stop and restart the timer', async ($, on) => {
+test('subagents appearing and leaving mid-animation switch layouts and stop and restart the timer', { options: { terminalArtStyle: 'blocks' } }, async ($, on) => {
   const { clock, ticks } = await busyEditing($, on)
   const props = { bodyColumns: 85 }
   let ui = await termBand($, props)
