@@ -3788,7 +3788,7 @@ test('terminalArt=false keeps the emoji line even with room', { options: { termi
 
 const brailleText = (tree: any) => /[⠁-⣿]/.test(JSON.stringify(tree))
 
-test('terminal band draws 4 braille rows by default, top-aligned, label left of the Mochi', async ($, on) => {
+test('terminal band draws 4 braille rows by default, meters and label on the bottom rows, label left of the Mochi', async ($, on) => {
   turnMocks(on)
   const clock = await boot($, on, { result: {} }, 'terminal')
   await clock.advance(800)
@@ -3803,7 +3803,8 @@ test('terminal band draws 4 braille rows by default, top-aligned, label left of 
   expect(out).not.toContain('backgroundColor')
   expect(out).toMatch(/editing register\.ts/)
   expect(out).not.toContain('(o.o)#')
-  expect(out).toContain('"alignItems":"flex-start"')
+  expect(out).not.toContain('"alignItems":"flex-start"')
+  expect(out.match(/"alignItems":"flex-end"/g)?.length).toBeGreaterThanOrEqual(3) // the band, the art group, the label column
   expect(out.indexOf('editing register.ts')).toBeLessThan(out.indexOf('art-0'))
   await ui.unmount()
 })

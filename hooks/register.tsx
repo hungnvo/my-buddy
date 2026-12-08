@@ -1064,7 +1064,9 @@ export const register: Register = (on, options) => {
       syncArt($, v.main, await $.clock.now())
       const cells = (artMode === 'blocks' ? buddyCells : buddyBraille)(v.main, 0, look, v.main === 'idle' ? 0 : artFrame)
       return (
-        <Box flexDirection="row" justifyContent="space-between" width="100%">
+        // Braille Mochi's body fills the lower three of its four rows (the top row holds only a hat or a prop), so the
+        // meters and the label sit on the bottom to line up with it.
+        <Box flexDirection="row" justifyContent="space-between" width="100%" {...(artMode === 'braille' && { alignItems: 'flex-end' as const })}>
           <Box flexDirection="column" flexShrink={0}>
             {rows.map(m => {
               const [lit, rest] = blockBar(m.pct)
@@ -1078,7 +1080,7 @@ export const register: Register = (on, options) => {
               )
             })}
           </Box>
-          <Box flexDirection="row" alignItems={artMode === 'blocks' ? 'flex-end' : 'flex-start'}>
+          <Box flexDirection="row" alignItems="flex-end">
             {v.subs.map(s => (
               <Text key={`sub-${s.id}`} dimColor>{`${EMOJI[s.state]} `}</Text>
             ))}
