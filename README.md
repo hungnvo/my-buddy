@@ -55,6 +55,8 @@ In the terminal, Mochi is drawn in braille dots, 8 columns by 4 rows, when the b
 
 **Cache countdown** under the label, e.g. `cache 4:12`: how long until the prompt cache goes cold. It turns yellow under a minute and reads `cache cold` once expired.
 
+**Cold-cache question**: when you send a prompt after the cache has gone cold, Mochi asks first (`Send` or `Edit first`), showing how long it has been cold and how many tokens the prompt resends. `Edit first` holds the prompt; press ↑ to get it back. It asks once per cold stretch, in the terminal and the desktop app. Turn it off with `--config coldAsk=false`.
+
 ## Leveling
 
 Mochi earns XP from real work and levels up each calendar month. XP is shared across all your sessions and resets on the 1st.

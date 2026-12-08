@@ -1110,11 +1110,16 @@ test('the desktop band draws the main Svg at 64 and subs at 36', async ($, on) =
 test('the terminal band draws the main buddy and subs as Text', async ($, on) => {
   await boot($, on, { result: {} }, 'terminal')
   await $.tool.call(sub('sub-1'))
-  const ui = await band($, 'terminal')
-  const out = await drawn(ui)
-  expect(count(out)).toBe(0)
-  expect(out).toMatch(/working on 1 helper/)
-  await ui.unmount()
+  // The art band (default props) and the one-line fallback (too narrow for art) both draw the running sub's emoji.
+  for (const props of [{}, { bodyColumns: 59 }]) {
+    const ui = await bandWith($, props, 'terminal')
+    const out = await drawn(ui)
+    expect(count(out)).toBe(0)
+    expect(artRows(await ui.drawn())).toBe('bodyColumns' in props ? 0 : 4)
+    expect(out).toMatch(/working on 1 helper/)
+    expect(out).toContain(`${EMOJI.reading} `)
+    await ui.unmount()
+  }
 })
 
 // ---------------------------------------------------------------- demo
@@ -4419,4 +4424,300 @@ test('background: a subagent finishing normally keeps its shells (only TaskStop 
   await c.clock.advance(3000)
   expect(stored()).toEqual(['b1:s1', 'b2:s2'])
   hasLabel(await bandOut($), `${LABELS.background} 2 tasks`)
+})
+
+// ---------------------------------------------------------------- the cold-cache question
+
+const coldMocks = (on: any, answer: { value: string | null }, ctx: { current: any } = { current: { tokens: 108_000, window: 200_000, percent: 54 } }) => {
+  stepMocks(on)
+  liveUsage(on, ctx)
+  const asked: any[] = []
+  on('tool.call', { tool: 'AskUserQuestion' } as any, (_: any, e: any) => {
+    asked.push(e)
+    if (answer.value === null) return { deny: 'dismissed' } as any
+    const q = e.questions[0]?.question ?? ''
+    return { result: { questions: e.questions, answers: { [q]: answer.value } } } as any
+  })
+  return asked
+}
+const typed = ($: any, extra: Record<string, unknown> = {}) =>
+  $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' }, ...extra } as any)
+// A reply, then 60 min of cache and 12 more cold.
+const goCold = async ($: any, on: any, advance: (ms: number) => Promise<void>) => {
+  await reply($)
+  await advance(72 * 60_000)
+}
+
+for (const surface of ['desktop', 'terminal'] as const) {
+  test(`${surface}: a prompt typed to a cold cache asks, and Send sends it`, async ($, on) => {
+    const asked = coldMocks(on, { value: 'Send' })
+    const clock = await boot($, on, { result: {} }, surface)
+    await goCold($, on, clock.advance)
+    const out = await typed($)
+    expect(out).toEqual({ text: 'go on' })
+    expect(asked).toHaveLength(1)
+    expect(asked[0].questions[0].question).toBe('The cache has been cold for 12m. This prompt resends 108k tokens.')
+    expect(asked[0].questions[0].header).toBe('Cold cache')
+    expect(asked[0].questions[0].options.map((o: any) => o.label ?? o)).toEqual(['Send', 'Edit first'])
+  })
+}
+
+test('Edit first holds the prompt and leaves the buddy as it was', async ($, on) => {
+  const asked = coldMocks(on, { value: 'Edit first' })
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  const before = await bandOut($)
+  const out = await typed($)
+  expect(out).toEqual({ drop: 'Held so you can edit. Press ↑ to get the prompt back.' })
+  expect(asked).toHaveLength(1)
+  expect(await bandOut($)).toBe(before)
+  expect(await bandOut($)).not.toContain(`" ${LABELS.thinking} "`)
+})
+
+for (const answer of [null, 'something typed instead'])
+  test(`a dismissed or unrecognised answer (${answer}) holds the prompt`, async ($, on) => {
+    coldMocks(on, { value: answer })
+    const clock = await boot($, on)
+    await goCold($, on, clock.advance)
+    expect(await typed($)).toEqual({ drop: 'Held so you can edit. Press ↑ to get the prompt back.' })
+  })
+
+test('the question asks once per cold episode', async ($, on) => {
+  const asked = coldMocks(on, { value: 'Edit first' })
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  await typed($)
+  expect(await typed($)).toEqual({ text: 'go on' })
+  expect(asked).toHaveLength(1)
+  // A new reply starts a new episode.
+  await reply($)
+  await clock.advance(61 * 60_000)
+  await typed($)
+  expect(asked).toHaveLength(2)
+})
+
+test('the question words the cold time and token count by size, and asks from the moment the cache expires', async ($, on) => {
+  const ctx = { current: { tokens: 0, window: 200_000 } as any }
+  const asked = coldMocks(on, { value: 'Send' }, ctx)
+  const clock = await boot($, on)
+  const s = 1000
+  for (const [coldMs, tokens, want] of [
+    [0, 999, 'cold for 0s. This prompt resends 999 tokens.'],
+    [45 * s, 1500, 'cold for 45s. This prompt resends 2k tokens.'],
+    [60 * s, 108_000, 'cold for 1m. This prompt resends 108k tokens.'],
+    [59 * 60 * s, 108_000, 'cold for 59m.'],
+    [60 * 60 * s, 108_000, 'cold for 1h.'],
+    [(2 * 60 + 5) * 60 * s, 108_000, 'cold for 2h 5m.'],
+  ] as const) {
+    ctx.current = { tokens, window: 200_000 }
+    await reply($)
+    await clock.advance(60 * 60 * s + coldMs)
+    asked.length = 0
+    await typed($)
+    expect(asked).toHaveLength(1)
+    expect(asked[0].questions[0].question).toContain(want)
+  }
+  // One second short of expiry is still warm.
+  await reply($)
+  await clock.advance(60 * 60 * s - 1000)
+  asked.length = 0
+  await typed($)
+  expect(asked).toHaveLength(0)
+})
+
+test('an unknown context size drops the second sentence', async ($, on) => {
+  const asked = coldMocks(on, { value: 'Send' }, { current: { window: 200_000 } })
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  await typed($)
+  expect(asked[0].questions[0].question).toBe('The cache has been cold for 12m.')
+})
+
+test('after the question, the model asking the person still shows waiting', async ($, on) => {
+  coldMocks(on, { value: 'Send' })
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  await typed($)
+  await $.turn.start({ text: 'go on', turnId: 't3' } as any)
+  await clock.advance(800)
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [{ question: 'which?', header: 'h', options: [{ label: 'a' }, { label: 'b' }] }] } as any)
+  await clock.advance(800)
+  hasLabel(await bandOut($), LABELS.waiting)
+})
+
+test('no question while the cache is warm or when there is no stamp', async ($, on) => {
+  const asked = coldMocks(on, { value: 'Send' })
+  const clock = await boot($, on)
+  expect(await typed($)).toEqual({ text: 'go on' }) // no stamp yet
+  await reply($)
+  await clock.advance(10 * 60_000)
+  expect(await typed($)).toEqual({ text: 'go on' })
+  expect(asked).toHaveLength(0)
+})
+
+// prompt overrides -> still no question
+for (const [name, extra] of [
+  ['a slash command', { command: { name: 'x' } }],
+  ['a meta prompt', { isMeta: true }],
+  ['a prompt typed mid-turn', { turnId: 't9' }],
+  ['a bridge origin', { origin: { kind: 'bridge' } }],
+  ['a task notification', { origin: { kind: 'task-notification' } }],
+] as const) {
+  test(`no question for ${name}`, async ($, on) => {
+    const asked = coldMocks(on, { value: 'Send' })
+    on('session.surfaces', () => ({ value: ['desktop'] }) as any) // a surface is attached: only the origin or flag keeps it from asking
+    const clock = await boot($, on)
+    await goCold($, on, clock.advance)
+    expect(await typed($, extra as any)).toEqual({ text: 'go on' })
+    expect(asked).toHaveLength(0)
+  })
+}
+
+test('no question while the main turn runs', async ($, on) => {
+  const asked = coldMocks(on, { value: 'Send' })
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  await $.turn.start({ text: 'hi', turnId: 't2' } as any)
+  await typed($)
+  expect(asked).toHaveLength(0)
+})
+
+test('coldAsk=false asks nothing', { options: { coldAsk: false } }, async ($, on) => {
+  const asked = coldMocks(on, { value: 'Send' })
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  expect(await typed($)).toEqual({ text: 'go on' })
+  expect(asked).toHaveLength(0)
+})
+
+test('an sdk-origin prompt with a desktop surface attached asks (the desktop app drives the engine as an SDK host)', async ($, on) => {
+  const asked = coldMocks(on, { value: 'Edit first' })
+  on('session.surfaces', () => ({ value: ['desktop'] }) as any)
+  const clock = await boot($, on, { result: {} }, 'desktop')
+  await goCold($, on, clock.advance)
+  expect(await typed($, { origin: { kind: 'sdk' } })).toEqual({ drop: 'Held so you can edit it.' })
+  expect(asked).toHaveLength(1)
+})
+
+test('an sdk host whose question cannot be asked sends the prompt; the terminal holds it', async ($, on) => {
+  const asked = coldMocks(on, { value: null })
+  on('session.surfaces', () => ({ value: ['desktop'] }) as any)
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  expect(await typed($, { origin: { kind: 'sdk' } })).toEqual({ text: 'go on' })
+  expect(asked).toHaveLength(1)
+  // A new cold episode, this time typed in the composer: a rejection holds.
+  await reply($)
+  await clock.advance(72 * 60_000)
+  expect(await typed($)).toEqual({ drop: 'Held so you can edit. Press ↑ to get the prompt back.' })
+  expect(asked).toHaveLength(2)
+})
+
+// Only the cold question itself passes untouched: any other AskUserQuestion while it is open still sets waiting.
+const COLD_TEXT = 'The cache has been cold for 12m. This prompt resends 108k tokens.'
+for (const [name, ask, agentId] of [
+  ['a different header and text', { question: 'which?', header: 'h' }, undefined],
+  ['the cold header with other text', { question: 'which?', header: 'Cold cache' }, undefined],
+  ['the cold text under another header', { question: COLD_TEXT, header: 'h' }, undefined],
+  ['a subagent asking the cold question verbatim', { question: COLD_TEXT, header: 'Cold cache' }, 'sub-1'],
+] as const) {
+  test(`${name} while the cold question is open still shows waiting`, async ($, on) => {
+    let release: (v: string) => void = () => {}
+    const gate = new Promise<string>(r => (release = r))
+    stepMocks(on)
+    liveUsage(on, { current: { tokens: 108_000, window: 200_000 } })
+    on('tool.call', { tool: 'AskUserQuestion' } as any, async (_: any, e: any) => {
+      if (e.questions[0].header !== 'Cold cache' || e.questions[0].question !== COLD_TEXT || e.agentId) return { result: {} } as any
+      const answer = await gate
+      return { result: { questions: e.questions, answers: { [e.questions[0].question]: answer } } } as any
+    })
+    const clock = await boot($, on)
+    await goCold($, on, clock.advance)
+    const first = typed($)
+    await clock.advance(10)
+    await $.tool.call({ tool: 'AskUserQuestion', questions: [{ ...ask, options: [{ label: 'a' }, { label: 'b' }] }], ...(agentId && { agentId }) } as any)
+    await clock.advance(800)
+    const out = await bandOut($)
+    if (agentId) expect(out).toContain(`subagent buddy, ${LABELS.waiting}`) // the sub's own state
+    else hasLabel(out, LABELS.waiting)
+    release('Send')
+    expect(await first).toEqual({ text: 'go on' })
+  })
+}
+
+test('a second prompt while the cold question is open is held, and goes through after the answer', async ($, on) => {
+  let release: (v: string) => void = () => {}
+  const gate = new Promise<string>(r => (release = r))
+  stepMocks(on)
+  liveUsage(on, { current: { tokens: 108_000, window: 200_000 } })
+  on('tool.call', { tool: 'AskUserQuestion' } as any, async (_: any, e: any) => {
+    const answer = await gate
+    return { result: { questions: e.questions, answers: { [e.questions[0].question]: answer } } } as any
+  })
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  const first = typed($)
+  await clock.advance(10)
+  expect(await typed($, { text: 'second' })).toEqual({ drop: 'Answer the cold-cache question first. Press ↑ to get the prompt back.' })
+  // A task notification is not typed here: it is unaffected.
+  expect(await typed($, { origin: { kind: 'task-notification' } })).toEqual({ text: 'go on' })
+  // Nor is a slash command or a meta prompt, even from the composer.
+  expect(await typed($, { command: { name: 'x' } })).toEqual({ text: 'go on' })
+  expect(await typed($, { isMeta: true })).toEqual({ text: 'go on' })
+  release('Send')
+  expect(await first).toEqual({ text: 'go on' })
+  expect(await typed($, { text: 'third' })).toEqual({ text: 'third' })
+})
+
+test('an sdk-origin prompt with no surface (a plain -p run) is not asked and goes through', async ($, on) => {
+  const asked = coldMocks(on, { value: 'Edit first' })
+  on('session.surfaces', () => ({ value: [] }) as any)
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  expect(await typed($, { origin: { kind: 'sdk' } })).toEqual({ text: 'go on' })
+  expect(asked).toHaveLength(0)
+})
+
+// A question held open by the test until it releases it.
+const openQuestion = (on: any) => {
+  let release: (v: string) => void = () => {}
+  const gate = new Promise<string>(r => (release = r))
+  const asked: any[] = []
+  stepMocks(on)
+  liveUsage(on, { current: { tokens: 108_000, window: 200_000 } })
+  on('session.surfaces', () => ({ value: ['desktop'] }) as any)
+  on('tool.call', { tool: 'AskUserQuestion' } as any, async (_: any, e: any) => {
+    asked.push(e)
+    const answer = await gate
+    return { result: { questions: e.questions, answers: { [e.questions[0].question]: answer } } } as any
+  })
+  return { asked, release }
+}
+
+for (const [name, extra] of [
+  ['an sdk prompt', { origin: { kind: 'sdk' } }],
+  ['a composer prompt typed into a running turn', { turnId: 't9' }],
+] as const) {
+  test(`${name} while the cold question is open goes through and is not asked again`, async ($, on) => {
+    const q = openQuestion(on)
+    const clock = await boot($, on)
+    await goCold($, on, clock.advance)
+    const first = typed($)
+    await clock.advance(10)
+    expect(await typed($, extra as any)).toEqual({ text: 'go on' })
+    expect(q.asked).toHaveLength(1)
+    q.release('Send')
+    expect(await first).toEqual({ text: 'go on' })
+  })
+}
+
+test('an sdk question that never settles does not block a later sdk prompt', async ($, on) => {
+  const q = openQuestion(on)
+  const clock = await boot($, on)
+  await goCold($, on, clock.advance)
+  void typed($, { origin: { kind: 'sdk' } }) // never released
+  await clock.advance(10)
+  expect(await typed($, { origin: { kind: 'sdk' }, text: 'later' })).toEqual({ text: 'later' })
+  expect(await typed($, { origin: { kind: 'sdk' }, text: 'and later' })).toEqual({ text: 'and later' })
+  expect(q.asked).toHaveLength(1)
 })

@@ -113,6 +113,21 @@ type ArtMode = 'braille' | 'blocks' | 'off'
 /** The terminalArt and terminalArtStyle options: off when terminalArt is false, else blocks when the style says so, else braille. */
 const artModeOf = (art: unknown, style: unknown): ArtMode =>
   art === false || art === 'false' ? 'off' : String(style ?? '').trim().toLowerCase() === 'blocks' ? 'blocks' : 'braille'
+/** The coldAsk option: the question before a cold send is on unless it is false. */
+const coldAskOf = (v: unknown): boolean => v !== false && v !== 'false'
+const COLD_SEND = 'Send'
+const COLD_HOLD = 'Edit first'
+/** A span of ms as `45s`, `12m` or `2h 5m`. */
+const spanText = (ms: number): string => {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m`
+  const h = Math.floor(m / 60)
+  return m % 60 ? `${h}h ${m % 60}m` : `${h}h`
+}
+const coldQuestion = (coldMs: number, tokens: number | undefined): string =>
+  `The cache has been cold for ${spanText(coldMs)}.${tokens === undefined ? '' : ` This prompt resends ${fmtTokens(tokens)} tokens.`}`
 const SUB_COLS = 10 // one subagent in the art band: the widest emoji (background, 9 columns) and a space
 const ART_GONE_MS = 1000 // a band unrendered this long is gone: the animation timer stops (renders can lag a tick or two)
 const ART_HOLD_MS = 120_000 // after this long in one state the art holds frame 0 and stops redrawing, until the state changes
@@ -281,6 +296,8 @@ let isBearer: boolean | null = null // whether the session is an OAuth (claude.a
 let limitsEpoch = 0 // bumped on logout: a measure in flight from before it must not write the old account's limits back
 let pruned = false // stale stamps are pruned once per process (a hot reload resets it)
 let mainRunning = false // between the main turn.start and turn.complete: the cache line is hidden
+let pendingCold: string | null = null // the text of the cold-cache question while it is open: its AskUserQuestion call is not the model's
+let coldAnsweredAt: number | null = null // the stamp (its `at`) of the cold episode the person was last asked about
 let askedUser = false // the main turn put a question to the person: it ends in waiting, not done
 const subTimers = new Map<string, Timer>()
 let workedTurn = false // the main turn made a non-housekeeping tool call
@@ -792,6 +809,7 @@ async function safe(fn: () => Promise<unknown>) {
 export const register: Register = (on, options) => {
   const minutes = Number(options.cacheTtlMinutes)
   const artMode = artModeOf(options.terminalArt, options.terminalArtStyle)
+  const coldAsk = coldAskOf(options.coldAsk)
   const ttlMs = (Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_TTL_MIN) * 60_000
 
 
@@ -814,6 +832,36 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
+    // First, so a held prompt leaves the buddy as it was. Any surface. A typed prompt arrives from the composer, or from
+    // an SDK host (the desktop app) with a surface attached to answer; a plain -p run has none, and bridge and the rest never ask.
+    const typedHere = coldAsk && (e.origin?.kind === 'composer' || e.origin?.kind === 'sdk') && !e.command && !e.isMeta
+    // A prompt behind an open question waits for the answer, so prompts cannot reorder.
+    // Only in the terminal, where the dialog has focus; an SDK host's question may never settle, so its prompts go on.
+    const freshTurn = e.turnId === undefined && !mainRunning
+    if (typedHere && freshTurn && pendingCold !== null && e.origin.kind === 'composer') {
+      return { drop: 'Answer the cold-cache question first. Press ↑ to get the prompt back.' }
+    }
+    if (typedHere && freshTurn && pendingCold === null) {
+      const c = await currentCache($)
+      const now = await $.clock.now()
+      if (
+        c && now >= c.at + c.ttlMs && coldAnsweredAt !== c.at &&
+        (e.origin.kind === 'composer' || (await $.session.surfaces().catch(() => [] as const)).length > 0)
+      ) {
+        const tokens = (await $.session.usage().catch(() => null))?.context.tokens
+        const question = coldQuestion(now - (c.at + c.ttlMs), tokens)
+        coldAnsweredAt = c.at
+        pendingCold = question
+        // A rejection cannot be told from "cannot ask here": the terminal holds, an SDK host (the desktop app) sends.
+        const answer = await $.ui
+          .ask(question, { options: [COLD_SEND, COLD_HOLD], header: 'Cold cache' })
+          .catch(() => (e.origin.kind === 'sdk' ? COLD_SEND : COLD_HOLD))
+          .finally(() => { pendingCold = null })
+        if (answer !== COLD_SEND) {
+          return { drop: e.origin.kind === 'sdk' ? 'Held so you can edit it.' : 'Held so you can edit. Press ↑ to get the prompt back.' }
+        }
+      }
+    }
     askedUser = false
     if (!mainRunning) workedTurn = false // a prompt queued mid-turn keeps the running turn's work
     await safe(() => pruneSubs($))
@@ -855,6 +903,11 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('tool.call', async ($, e, next) => {
+    if (pendingCold !== null && !e.agentId && e.tool === 'AskUserQuestion') {
+      // Only the cold-cache question itself passes untouched; the model's own question still sets waiting.
+      const q = (e as { questions?: { question?: unknown; header?: unknown }[] }).questions?.[0]
+      if (q?.header === 'Cold cache' && q.question === pendingCold) return next(e)
+    }
     if (e.tool === 'TaskStop') {
       // Stopping a task ends it, whichever thread asked; a refused call stopped nothing.
       const a = e as { task_id?: unknown; shell_id?: unknown }

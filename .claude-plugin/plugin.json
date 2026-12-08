@@ -9,6 +9,12 @@
       "description": "How long one API response keeps the prompt cache warm: 60 on the 1-hour tier (the default), 5 on the 5-minute tier.",
       "default": 60
     },
+    "coldAsk": {
+      "type": "boolean",
+      "title": "Ask before a cold send",
+      "description": "Before a prompt you type goes to a cold prompt cache, ask whether to send it or edit it first.",
+      "default": true
+    },
     "terminalArt": {
       "type": "boolean",
       "title": "Pixel Mochi in the terminal",
